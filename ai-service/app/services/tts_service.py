@@ -13,6 +13,11 @@ from app.models.response import TextToSpeechResponse
 settings = get_settings()
 
 
+def _is_english(language: str | None) -> bool:
+    """True for BCP-47 codes such as 'en' or 'en-US'."""
+    return (language or "").lower().startswith("en")
+
+
 class TextToSpeechService:
     """
     Service to convert text to speech audio.
@@ -66,23 +71,59 @@ class TextToSpeechService:
     async def _synthesize_edge_tts(self, request: TextToSpeechRequest) -> TextToSpeechResponse:
         """
         Microsoft Edge TTS (free, no API key).
-        Default voice: vi-VN-HoaiMyNeural.
+        Default voice: vi-VN-HoaiMyNeural, or en-US-AriaNeural when the language is English.
         Requires TTS_PROVIDER=edge_tts.
+
+        The upstream websocket occasionally closes without sending any audio
+        ("NoAudioReceived"). Retrying a couple of times makes the endpoint
+        reliable enough for a live exam.
         """
+        import asyncio
+
         import edge_tts
+        from edge_tts.exceptions import NoAudioReceived
 
-        voice = request.voice or "vi-VN-HoaiMyNeural"
-        communicate = edge_tts.Communicate(request.text, voice)
-        audio_chunks = bytearray()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_chunks.extend(chunk["data"])
+        voice = request.voice or (
+            "en-US-AriaNeural" if _is_english(request.language) else "vi-VN-HoaiMyNeural"
+        )
+        last_error: Exception | None = None
 
-        audio_b64 = base64.b64encode(bytes(audio_chunks)).decode("utf-8")
-        return TextToSpeechResponse(
-            success=True,
-            audio_base64=audio_b64,
-            audio_format="mp3",
+        for attempt in range(1, settings.tts_max_retries + 1):
+            try:
+                communicate = edge_tts.Communicate(request.text, voice)
+                audio_chunks = bytearray()
+                async for chunk in communicate.stream():
+                    if chunk["type"] == "audio":
+                        audio_chunks.extend(chunk["data"])
+            except NoAudioReceived as exc:
+                last_error = exc
+                logger.warning(
+                    f"[TTSService] Edge TTS returned no audio "
+                    f"(attempt {attempt}/{settings.tts_max_retries})."
+                )
+                if attempt < settings.tts_max_retries:
+                    await asyncio.sleep(settings.tts_retry_delay_seconds)
+                continue
+
+            if not audio_chunks:
+                last_error = RuntimeError("Edge TTS returned an empty audio stream.")
+                logger.warning(
+                    f"[TTSService] Edge TTS returned an empty stream "
+                    f"(attempt {attempt}/{settings.tts_max_retries})."
+                )
+                if attempt < settings.tts_max_retries:
+                    await asyncio.sleep(settings.tts_retry_delay_seconds)
+                continue
+
+            audio_b64 = base64.b64encode(bytes(audio_chunks)).decode("utf-8")
+            return TextToSpeechResponse(
+                success=True,
+                audio_base64=audio_b64,
+                audio_format="mp3",
+            )
+
+        raise RuntimeError(
+            f"Edge TTS failed after {settings.tts_max_retries} attempts: {last_error}"
         )
 
     # ── Google TTS ─────────────────────────────────────────
@@ -96,8 +137,10 @@ class TextToSpeechService:
         if not settings.google_tts_api_key:
             raise ValueError("GOOGLE_TTS_API_KEY is not set.")
 
-        # Default Vietnamese female voice
-        voice_name = request.voice or "vi-VN-Standard-A"
+        # Default female voice for the requested language (Vietnamese unless English is asked for)
+        voice_name = request.voice or (
+            "en-US-Standard-C" if _is_english(request.language) else "vi-VN-Standard-A"
+        )
         url = (
             f"https://texttospeech.googleapis.com/v1/text:synthesize"
             f"?key={settings.google_tts_api_key}"
